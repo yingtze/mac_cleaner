@@ -795,14 +795,17 @@ func fmtSize(_ bytes: Int64) -> String {
 }
 
 // FIX #7: NumberFormatter di-init ulang setiap pemanggilan — mahal karena
-// parsing locale. Dijadikan static agar hanya dibuat sekali seumur proses.
+// parsing locale. Diangkat ke level file agar hanya dibuat sekali seumur proses.
+// Catatan: `static let` hanya valid di dalam type (class/struct/enum) di Swift,
+// tidak bisa di dalam free function — jadi diletakkan di sini sebagai let biasa.
+private let _commaFormatter: NumberFormatter = {
+    let f = NumberFormatter()
+    f.numberStyle = .decimal
+    return f
+}()
+
 func fmtComma(_ n: Int) -> String {
-    static let nf: NumberFormatter = {
-        let f = NumberFormatter()
-        f.numberStyle = .decimal
-        return f
-    }()
-    return nf.string(from: NSNumber(value: n)) ?? "\(n)"
+    return _commaFormatter.string(from: NSNumber(value: n)) ?? "\(n)"
 }
 
 func printReport(_ results: [ScanItem], dryRun: Bool, verbose: Bool, asJSON: Bool) {

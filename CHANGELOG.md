@@ -30,7 +30,7 @@ dan proyek ini mengikuti [Semantic Versioning](https://semver.org/lang/id/).
   Tambahkan `guard bytes >= 0` untuk menghindari output tidak masuk akal jika terjadi overflow pada kalkulasi ukuran file.
 
 - **`fmtComma` — `NumberFormatter` jadi `static` (#7)**
-  `NumberFormatter` sebelumnya dibuat ulang setiap pemanggilan (mahal karena parsing locale). Sekarang dijadikan `static` — dibuat sekali seumur proses.
+  `NumberFormatter` sebelumnya dibuat ulang setiap pemanggilan (mahal karena parsing locale). Diangkat ke level file sebagai `private let` — `static let` hanya valid di dalam type di Swift, tidak di free function.
 
 - **`rulesStatusString` — hapus nomor menu hardcoded (#8)**
   Teks `"run option 7"` diganti `"gunakan --init-rules"` agar tidak basi jika urutan menu berubah.
