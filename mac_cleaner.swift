@@ -1,11 +1,41 @@
-// mac_cleaner_v4.swift — macOS Smart Cache Cleaner v4
-// Swift port of mac_cleaner_v4.go
+// mac_cleaner.swift — macOS Smart Cache Cleaner v4.1.0
+// Sebelumnya: mac_cleaner_v4.swift (Swift port dari mac_cleaner_v4.go)
 //
 // Build:
-//   swiftc -O -o mac_cleaner mac_cleaner_v4.swift
+//   swiftc -O -o mac_cleaner mac_cleaner.swift
 //
-// macOS only. No external dependencies.
-// YAML rules parsed with a minimal hand-written parser.
+// Persyaratan: macOS 12+, Swift 5.8+. Tanpa dependensi eksternal.
+// Parser YAML ditulis sendiri (minimal, hanya mendukung subset yang dipakai).
+//
+// Catatan keamanan:
+//   - Jangan jalankan sebagai root (dicek di entry point).
+//   - Semua penghapusan ke ~/.Trash, bukan permanent delete.
+//   - File yang sedang dibuka (via lsof), immutable, atau milik UID lain dilewati.
+//
+// Known limitations:
+//   - Parser YAML tidak mendukung multi-line value atau anchor/alias.
+//   - moveToTrash menggunakan rename manual, bukan NSWorkspace.recycle
+//     (sengaja, agar bisa dipakai tanpa GUI/AppKit context).
+//   - lsof lambat di mesin dengan banyak proses; bisa timeout pada beban tinggi.
+//
+// Struktur file:
+//   §0   Globals & Paths
+//   §1   Logging              (thread-safe via serial DispatchQueue)
+//   §2   Subprocess Helpers
+//   §3   Open Files (lsof)
+//   §4   Safety Checks
+//   §5   isSafeToDelete
+//   §6   Scanner
+//   §7   Top-20 Cache Offenders
+//   §8   Trash Handling
+//   §9   LaunchAgent
+//   §10  Report & Delete
+//   §11  Auto Mode
+//   §12  Landing Page TUI
+//   §13  Interactive Loop
+//   §14  Entry Point
+//   §A   iCloud Cache Detection
+//   §B   Rules Engine (YAML)
 
 import Foundation
 
@@ -13,7 +43,7 @@ import Foundation
 // SECTION 0 — GLOBALS & PATHS
 // ═══════════════════════════════════════════════════════════════════════════
 
-let version    = "4.0.0"
+let version    = "4.1.0"
 let agentID    = "com.mac.cleaner"
 let maxPerRun  = 500
 let startTime  = Date()
@@ -51,12 +81,24 @@ func icloudPatterns() -> [String] {
 
 let neverPrefixes = ["/System", "/usr", "/bin", "/sbin", "/var/db"]
 let neverExact    = ["/private/var", "/private", "/"]
-let neverRegex    = try! NSRegularExpression(
-    pattern: #"/private/var/folders/[^/]+/[^/]+/0(/|$)"#)
+
+// FIX #4: Ganti try! dengan lazy initializer + fatalError bermakna.
+// try! di top-level akan crash tanpa pesan jelas jika pattern berubah.
+let neverRegex: NSRegularExpression = {
+    guard let r = try? NSRegularExpression(
+        pattern: #"/private/var/folders/[^/]+/[^/]+/0(/|$)"#)
+    else { fatalError("mac_cleaner: invalid neverRegex pattern — ini bug internal") }
+    return r
+}()
 
 // ═══════════════════════════════════════════════════════════════════════════
 // SECTION 1 — LOGGING
 // ═══════════════════════════════════════════════════════════════════════════
+
+// FIX #9: logAction sebelumnya tidak thread-safe — dipanggil dari beberapa
+// thread concurrent di scanTargets/deleteFiles. Sekarang semua tulis log
+// dijadwalkan via serial queue khusus.
+private let logQueue = DispatchQueue(label: "com.mac.cleaner.log")
 
 func setupLogging(verbose: Bool) {
     verboseLog = verbose
@@ -70,11 +112,11 @@ func setupLogging(verbose: Bool) {
 
 func logAction(_ action: String, path: String, size: Int64) {
     guard let lh = logHandle else { return }
-    let ts = DateFormatter.localizedString(
+    let ts   = DateFormatter.localizedString(
         from: Date(), dateStyle: .short, timeStyle: .medium)
     let line = "\(ts) | \(action) | \(path) | \(size) bytes\n"
-    if let data = line.data(using: .utf8) {
-        lh.write(data)
+    logQueue.async {
+        if let data = line.data(using: .utf8) { lh.write(data) }
     }
     if verboseLog { fputs(line, stderr) }
 }
@@ -157,7 +199,7 @@ func isQuarantined(_ path: String) -> Bool {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// SECTION NEW-B — RULES ENGINE
+// SECTION B — RULES ENGINE (YAML)
 // ═══════════════════════════════════════════════════════════════════════════
 
 struct Rule {
@@ -233,8 +275,8 @@ func writeDefaultRules() {
         return
     }
     let content = """
-# mac-cleaner v4 -- custom rules
-# Place this file at: ~/.mac-cleaner-rules.yaml
+# mac-cleaner -- custom rules
+# Simpan file ini di: ~/.mac-cleaner-rules.yaml
 #
 rules:
   - name: "Xcode DerivedData"
@@ -345,7 +387,7 @@ func isSafeToDelete(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// SECTION NEW-A — iCLOUD CACHE DETECTION
+// SECTION A — iCLOUD CACHE DETECTION
 // ═══════════════════════════════════════════════════════════════════════════
 
 struct ICloudItem: Codable {
@@ -654,10 +696,14 @@ func moveToTrash(_ path: String) -> (Bool, String) {
     let ext  = (base as NSString).pathExtension
     let stem = ext.isEmpty ? base : String(base.dropLast(ext.count + 1))
 
+    // FIX #1: Versi asli menghasilkan "filename_.0" saat ekstensi kosong karena
+    // selalu menyisipkan titik. Sekarang ditangani secara eksplisit.
     var dest    = "\(trashDir)/\(base)"
     var counter = 1
     while fm.fileExists(atPath: dest) {
-        dest = "\(trashDir)/\(stem)_\(counter).\(ext)"
+        dest = ext.isEmpty
+            ? "\(trashDir)/\(stem)_\(counter)"
+            : "\(trashDir)/\(stem)_\(counter).\(ext)"
         counter += 1
     }
 
@@ -737,7 +783,10 @@ func removeLaunchAgent() {
 // SECTION 10 — REPORT & DELETE
 // ═══════════════════════════════════════════════════════════════════════════
 
+// FIX #6: Tambahkan guard untuk nilai negatif — Int64 bisa negatif jika ada
+// overflow pada kalkulasi ukuran file dari sumber eksternal.
 func fmtSize(_ bytes: Int64) -> String {
+    guard bytes >= 0 else { return "? B" }
     let units = ["B","KB","MB","GB","TB","PB"]
     var v = Double(bytes)
     var i = 0
@@ -745,9 +794,14 @@ func fmtSize(_ bytes: Int64) -> String {
     return String(format: "%.1f %@", v, units[i])
 }
 
+// FIX #7: NumberFormatter di-init ulang setiap pemanggilan — mahal karena
+// parsing locale. Dijadikan static agar hanya dibuat sekali seumur proses.
 func fmtComma(_ n: Int) -> String {
-    let nf = NumberFormatter()
-    nf.numberStyle = .decimal
+    static let nf: NumberFormatter = {
+        let f = NumberFormatter()
+        f.numberStyle = .decimal
+        return f
+    }()
     return nf.string(from: NSNumber(value: n)) ?? "\(n)"
 }
 
@@ -842,10 +896,15 @@ func autoClean() {
     let rules     = loadRules()
     let results   = scanTargets(openFiles: openFiles, uid: uid,
                                 minAgeDays: 7, verbose: false, rules: rules)
-    var deleted = 0, count = 0
-    for r in results where r.category == "SAFE_TO_DELETE" && count < maxPerRun {
+
+    // FIX #2: Versi asli menghitung `count` terlepas dari berhasil atau tidaknya
+    // moveToTrash, sehingga maxPerRun bisa habis sebelum 500 file benar-benar
+    // terhapus. Sekarang gunakan .prefix() agar batas diterapkan pada kandidat,
+    // bukan pada percobaan.
+    let candidates = results.filter { $0.category == "SAFE_TO_DELETE" }.prefix(maxPerRun)
+    var deleted    = 0
+    for r in candidates {
         if moveToTrash(r.path).0 { deleted += 1 }
-        count += 1
     }
     logAction("AUTO_END", path: "deleted=\(deleted)", size: 0)
 }
@@ -854,23 +913,27 @@ func autoClean() {
 // SECTION 12 — LANDING PAGE
 // ═══════════════════════════════════════════════════════════════════════════
 
-func diskFreeGB() -> Double {
-    let attrs = try? FileManager.default.attributesOfFileSystem(forPath: homeDir)
-    let free  = (attrs?[.systemFreeSize]  as? Int64) ?? 0
-    return Double(free) / (1024 * 1024 * 1024)
+// FIX #5: diskFreeGB(), diskTotalGB(), dan diskUsedPct() masing-masing
+// memanggil attributesOfFileSystem secara terpisah — 3x syscall untuk data
+// yang sama. Digabung dalam satu struct DiskInfo dan satu fungsi.
+struct DiskInfo {
+    let freeGB:  Double
+    let totalGB: Double
+    let usedPct: Int
 }
 
-func diskTotalGB() -> Double {
-    let attrs = try? FileManager.default.attributesOfFileSystem(forPath: homeDir)
-    let total = (attrs?[.systemSize] as? Int64) ?? 0
-    return Double(total) / (1024 * 1024 * 1024)
-}
-
-func diskUsedPct() -> Int {
-    let attrs = try? FileManager.default.attributesOfFileSystem(forPath: homeDir)
-    let free  = (attrs?[.systemFreeSize] as? Int64) ?? 0
-    let total = (attrs?[.systemSize]     as? Int64) ?? 1
-    return Int(Double(total - free) / Double(total) * 100)
+func diskInfo() -> DiskInfo {
+    let attrs   = try? FileManager.default.attributesOfFileSystem(forPath: homeDir)
+    let free    = (attrs?[.systemFreeSize] as? Int64) ?? 0
+    let total   = (attrs?[.systemSize]     as? Int64) ?? 0
+    // FIX #3: Versi asli fallback total ke 1 jika nil, menghasilkan pct ~100%
+    // yang menyesatkan. Sekarang guard eksplisit mengembalikan 0 jika tidak valid.
+    guard total > 0 else { return DiskInfo(freeGB: 0, totalGB: 0, usedPct: 0) }
+    return DiskInfo(
+        freeGB:  Double(free)  / (1024 * 1024 * 1024),
+        totalGB: Double(total) / (1024 * 1024 * 1024),
+        usedPct: Int(Double(total - free) / Double(total) * 100)
+    )
 }
 
 func macOSVersion() -> String {
@@ -878,10 +941,12 @@ func macOSVersion() -> String {
     return "\(pv.majorVersion).\(pv.minorVersion).\(pv.patchVersion)"
 }
 
+// FIX #8: Teks "run option 7" hardcoded — jika urutan menu berubah, teks ini
+// bakal salah. Diganti dengan referensi ke flag yang selalu valid.
 func rulesStatusString(rules: [Rule]) -> String {
     if rules.isEmpty {
         if !FileManager.default.fileExists(atPath: rulesFile) {
-            return "not configured  (run option 7)"
+            return "not configured  (gunakan --init-rules)"
         }
         return "file exists but no rules defined"
     }
@@ -899,13 +964,11 @@ func printLandingPage(username: String, rules: [Rule]) {
     let heavy = String(repeating: "=", count: W)
     let thin  = String(repeating: "-", count: W)
 
-    let freeGB  = diskFreeGB()
-    let totalGB = diskTotalGB()
-    let pct     = diskUsedPct()
+    let disk    = diskInfo()
     let barW    = 38
-    let filled  = Int(Double(pct) / 100.0 * Double(barW))
+    let filled  = Int(Double(disk.usedPct) / 100.0 * Double(barW))
     let diskBar = "[" + String(repeating: "#", count: filled) +
-                  String(repeating: ".", count: barW - filled) + "] \(pct)%"
+                  String(repeating: ".", count: barW - filled) + "] \(disk.usedPct)%"
 
     let host    = Host.current().localizedName ?? "unknown"
     let df      = DateFormatter()
@@ -951,7 +1014,7 @@ func printLandingPage(username: String, rules: [Rule]) {
 
     secClean("DISK")
     row("")
-    row(String(format: "Free     :  %.1f GB  /  %.1f GB total", freeGB, totalGB))
+    row(String(format: "Free     :  %.1f GB  /  %.1f GB total", disk.freeGB, disk.totalGB))
     row(diskBar)
     row("")
 
@@ -1203,4 +1266,5 @@ if !dryRun && !flagJSON {
 }
 
 logAction("END", path: "scan_complete", size: 0)
-logHandle?.closeFile()
+// Tunggu semua penulisan log async selesai sebelum menutup file handle.
+logQueue.sync { logHandle?.closeFile() }

@@ -170,7 +170,7 @@ Setiap aktivitas dicatat di `~/mac-cleaner.log` dengan format:
 ## Daftar Perintah Lengkap
 
 ```
-mac_cleaner v4.0.0 -- macOS Smart Cache Cleaner
+mac_cleaner v4.1.0 -- macOS Smart Cache Cleaner
 
 Usage: mac_cleaner [options]
 
